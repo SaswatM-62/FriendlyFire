@@ -129,7 +129,7 @@ jobs:
           # reads from GitHub and the repository can be private.
           mkdir -p bundle/postgres-init
           cp infra/aws/deploy/compose.yaml infra/aws/deploy/Caddyfile infra/aws/deploy/deploy.sh \
-            infra/aws/deploy/sync-testplayers.sh bundle/
+            infra/aws/deploy/sync-testplayers.sh infra/aws/deploy/postgres-backup.sh bundle/
           cp infra/local/postgres/init/01-schemas.sh bundle/postgres-init/
           payload=$(tar -czf - -C bundle . | base64 -w0)
           echo "Stack files: ${#payload} bytes"

@@ -28,6 +28,11 @@ output "parameter_path" {
   value       = local.parameter_path
 }
 
+output "backup_bucket" {
+  description = "The nightly database dumps: s3://<backup_bucket>/postgres/<date>.dump"
+  value       = aws_s3_bucket.backups.bucket
+}
+
 output "config_bucket" {
   description = "Upload the test players here: aws s3 cp testplayers.json s3://<config_bucket>/testplayers.json"
   value       = aws_s3_bucket.config.bucket

@@ -9,5 +9,5 @@ domain = "example.com"
 # Defaults, shown for reference:
 # availability_zone = ""  (<region>a)
 # instance_type     = "t4g.small"
-# data_volume_gb    = 20
-# snapshot_days     = 7
+# data_volume_gb    = 8
+# backup_days       = 14

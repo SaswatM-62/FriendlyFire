@@ -45,7 +45,7 @@ resource "aws_security_group" "vm" {
 
 resource "aws_vpc_security_group_ingress_rule" "http" {
   security_group_id = aws_security_group.vm.id
-  description       = "HTTP: Let's Encrypt and the redirect to HTTPS"
+  description       = "HTTP: LetsEncrypt and the redirect to HTTPS"
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "tcp"
   from_port         = 80
@@ -72,7 +72,7 @@ resource "aws_vpc_security_group_ingress_rule" "http3" {
 
 resource "aws_vpc_security_group_egress_rule" "all" {
   security_group_id = aws_security_group.vm.id
-  description       = "Out: ECR, SSM, Let's Encrypt, HenrikDev, Auth0, OS updates"
+  description       = "Out: ECR, SSM, LetsEncrypt, HenrikDev, Auth0, OS updates"
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "-1"
 }

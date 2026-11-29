@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deploys one build of FriendlyFire on the VM. Run as root by the "Deploy to AWS" workflow
 # through SSM Run Command (no SSH). The workflow sends this folder (compose.yaml, the
-# Caddyfile, this script, sync-testplayers.sh) and the Postgres init script, at the commit being deployed,
-# inside the command itself and unpacks them in /opt/friendlyfire/release: the VM never
+# Caddyfile, this script, sync-testplayers.sh, postgres-backup.sh) and the Postgres init
+# script, at the commit being deployed, inside the command itself and unpacks them in /opt/friendlyfire/release: the VM never
 # needs access to GitHub, so the repository can be private.
 #
 #   bash /opt/friendlyfire/release/deploy.sh <environment> <commit>
@@ -11,8 +11,9 @@
 # 2. Writes .env from SSM Parameter Store (/friendlyfire/<environment>/env/*).
 # 3. Copies the test players from the S3 config bucket (sync-testplayers.sh) and installs
 #    the unit that copies them again at boot.
-# 4. Pulls the images tagged <commit> from ECR and restarts what changed.
-# 5. Waits until the Gateway answers, then removes images older than a week.
+# 4. Installs the nightly database backup (postgres-backup.sh, a systemd timer).
+# 5. Pulls the images tagged <commit> from ECR and restarts what changed.
+# 6. Waits until the Gateway answers, then removes images older than a week.
 set -euo pipefail
 export PATH="${PATH}:/snap/bin"
 
@@ -31,6 +32,13 @@ export AWS_DEFAULT_REGION=${region}
 
 log() { echo "[deploy $(date -u +%H:%M:%S)] $*"; }
 
+# Postgres and Caddy keep their data on the data disk. If it isn't mounted, starting the
+# stack would quietly put a new, empty database on the system disk instead.
+if ! mountpoint -q /srv/friendlyfire; then
+  log "the data disk isn't mounted at /srv/friendlyfire: see infra/aws/README.md, \"A lost data disk\""
+  exit 1
+fi
+
 mkdir -p "${dir}/postgres-init"
 cd "${dir}"
 # One deploy at a time.
@@ -38,19 +46,27 @@ exec 8> "${dir}/.deploy.lock"
 flock 8
 
 log "stack files from ${commit}"
-cp "${release}/compose.yaml" "${release}/Caddyfile" "${release}/sync-testplayers.sh" .
+cp "${release}/compose.yaml" "${release}/Caddyfile" "${release}/sync-testplayers.sh" "${release}/postgres-backup.sh" .
 cp "${release}/postgres-init/01-schemas.sh" postgres-init/
 
 umask 077
 log "writing .env from ${params}/env"
 aws ssm get-parameters-by-path --path "${params}/env/" --recursive --with-decryption --output json \
   | python3 -c '
-import json, sys
+import json, re, sys
+# Values that must look a certain way, checked here so a placeholder left in fails now,
+# with its name, instead of as a container that keeps restarting.
+shapes = {
+    "ACME_EMAIL": (r"[^@\s]+@[^@\s]+\.[^@\s]+", "an email address"),
+    "DOMAIN": (r"[a-z0-9-]+(\.[a-z0-9-]+)+", "a bare domain such as example.com (no https://, no app.)"),
+}
 lines = []
 for p in json.load(sys.stdin)["Parameters"]:
     name, value = p["Name"].rsplit("/", 1)[1], p["Value"]
-    if "\x27" in value or "\n" in value:
-        sys.exit(f"{name}: values cannot contain a single quote or a newline")
+    if "\x27" in value or "\n" in value or "\r" in value:
+        sys.exit(f"{name}: values cannot contain a single quote, a newline or a carriage return")
+    if name in shapes and not re.fullmatch(shapes[name][0], value):
+        sys.exit(f"{name} in SSM Parameter Store must be {shapes[name][1]}; fix it with put-parameter --overwrite")
     lines.append(f"{name}=\x27{value}\x27")
 print("\n".join(sorted(lines)))
 ' > .env.new
@@ -90,6 +106,41 @@ if ! cmp -s "${unit}.new" "${unit}"; then
   systemctl enable friendlyfire-testplayers.service
 else
   rm -f "${unit}.new"
+fi
+
+# Nightly database dump to the S3 backups bucket. Persistent: a night missed while the
+# VM was off runs at the next boot.
+install_unit() {
+  local path=$1 content=$2
+  printf '%s\n' "${content}" > "${path}.new"
+  if cmp -s "${path}.new" "${path}"; then
+    rm -f "${path}.new"
+    return 1
+  fi
+  mv "${path}.new" "${path}"
+}
+backup_changed=0
+install_unit /etc/systemd/system/friendlyfire-postgres-backup.service "[Unit]
+Description=Back up FriendlyFire's database to S3 (infra/aws/deploy/postgres-backup.sh)
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/bin/bash ${dir}/postgres-backup.sh ${environment} backup" && backup_changed=1
+install_unit /etc/systemd/system/friendlyfire-postgres-backup.timer "[Unit]
+Description=Nightly FriendlyFire database backup
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target" && backup_changed=1
+if [ "${backup_changed}" -eq 1 ]; then
+  systemctl daemon-reload
+  systemctl enable --now friendlyfire-postgres-backup.timer
 fi
 
 log "pulling images ${registry}/friendlyfire-${environment}/*:${commit}"

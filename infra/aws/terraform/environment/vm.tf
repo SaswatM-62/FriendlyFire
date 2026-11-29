@@ -1,6 +1,6 @@
 # The VM: Ubuntu 24.04 on Graviton, Docker Compose, the whole stack (infra/aws/deploy).
 # Postgres and Caddy's certificates live on a separate encrypted data disk that survives
-# the VM being replaced and is snapshotted daily (backups.tf).
+# the VM being replaced; the database is also dumped to S3 every night (backups.tf).
 
 data "aws_ssm_parameter" "ubuntu" {
   name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
@@ -49,6 +49,21 @@ data "aws_iam_policy_document" "vm" {
     sid       = "ReadTheTestPlayers"
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.config.arn}/testplayers.json"]
+  }
+  statement {
+    sid       = "WriteAndReadTheDatabaseBackups"
+    actions   = ["s3:PutObject", "s3:GetObject"]
+    resources = ["${aws_s3_bucket.backups.arn}/postgres/*"]
+  }
+  statement {
+    sid       = "ListTheDatabaseBackups"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.backups.arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["postgres/*"]
+    }
   }
 }
 
@@ -99,10 +114,7 @@ resource "aws_ebs_volume" "data" {
   size              = var.data_volume_gb
   type              = "gp3"
   encrypted         = true
-  tags = {
-    Name   = "${local.name}-data"
-    Backup = "${local.name}-daily"
-  }
+  tags              = { Name = "${local.name}-data" }
 
   lifecycle {
     prevent_destroy = true

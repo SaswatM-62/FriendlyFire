@@ -30,13 +30,13 @@ variable "instance_type" {
 }
 
 variable "data_volume_gb" {
-  description = "Size of the separate data disk (Postgres, Caddy's certificates), snapshotted daily."
+  description = "Size of the separate data disk (Postgres, Caddy's certificates). A disk can grow later but never shrink."
   type        = number
-  default     = 20
+  default     = 8
 }
 
-variable "snapshot_days" {
-  description = "How many daily snapshots of the data disk to keep."
+variable "backup_days" {
+  description = "How many days each nightly database dump is kept in the backups bucket (backups.tf)."
   type        = number
-  default     = 7
+  default     = 14
 }

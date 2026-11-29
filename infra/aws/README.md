@@ -21,10 +21,11 @@ Each environment is one small VM, not a cluster, with the whole stack in Docker 
             │    ├─ frontend :3000                                         │
             │    ├─ gateway-service :8080 ─ account · room · scoring       │
             │    └─ mock-rso-service :8090      quiz-engine · match-data   │
-            │  postgres (data disk /srv/friendlyfire, snapshotted daily)   │
+            │  postgres (data disk /srv/friendlyfire, dumped to S3 nightly)│
             └──────────────────────────────────────────────────────────────┘
    ECR (images per commit) · SSM Parameter Store (settings, secrets) · SSM Run Command (deploys)
    S3 config bucket (testplayers.json) → Lambda → SSM → /opt/friendlyfire/config on the VM
+   S3 backups bucket ← nightly pg_dump from the VM (kept 14 days)
 ```
 
 - **Images:** each service's image is the `prod` stage of its Dockerfile. The [Deploy to AWS](../../.github/workflows/deploy-aws.yml) workflow builds them for arm64 on GitHub's ARM runners, tagged with the commit SHA.
@@ -47,25 +48,27 @@ Each environment is one small VM, not a cluster, with the whole stack in Docker 
   4. The Gateway and the mock RSO check that file every 10 seconds and re-read it when it changes. Nothing restarts and no game is interrupted. A broken file keeps the last good list.
   - Every deploy and every boot copies the file too, so an upload while the VM was off isn't lost.
 
-**Memory:** the VM has 2 GB of memory and a 2 GB swap file. Each service has a memory limit in [compose.yaml](deploy/compose.yaml), and the three JVMs have small heaps. If a service keeps restarting, `docker compose ps` and `docker compose logs <service>` show whether it ran out of memory (exit code 137). If it did, raise its `mem_limit`, lower another one's, or set `instance_type = "t4g.medium"`.
+**Memory:** the VM has 2 GB of memory and a 2 GB swap file. Each service has a memory limit in [compose.yaml](deploy/compose.yaml), and the three JVMs have small heaps. If a service keeps restarting, `docker compose ps` and `docker compose logs <service>` show whether it ran out of memory (exit code 137). If it did, raise its `mem_limit` and lower another one's. A bigger VM (`instance_type = "t4g.medium"`) needs the paid plan: the free plan only runs free-tier-eligible types such as t4g.small.
 
-**Cost:** about $20–25 a month for `dev`, as of November 2026:
-- t4g.small: about $12
-- two 20 GB gp3 disks: about $3
-- the public IPv4 address: about $3.60
-- snapshots and ECR storage: a few dollars
-- the Lambda, S3 and the event: nothing at this scale
+**Cost:** about $19 a month for `dev`, from the AWS price list for us-east-2 (November 2026):
+- t4g.small, always on: $0.0168 an hour, $12.26
+- the gp3 disks, 20 GB system and 8 GB data: $0.08 per GB-month, $2.24
+- the public IPv4 address: $0.005 an hour, $3.65
+- ECR storage ($0.10 per GB-month): under $0.50
+- the database dumps, the Lambda, S3, SSM, Parameter Store and the first 100 GB of traffic out: nothing at this scale
+On the free plan this comes out of the credits; the plan ends after 6 months (or when the credits run out), and the account closes unless it's upgraded to the paid plan first.
 
 ## Files
 
 | Path | What it is |
 |---|---|
 | `terraform/bootstrap/` | The S3 bucket for every environment's Terraform state. Run once per AWS account. |
-| `terraform/environment/` | One environment: VPC, VM, data disk, Elastic IP, ECR repositories, IAM roles, the deploy workflow's IAM user (`github.tf`), daily snapshots, and the test players bucket and Lambda (`testplayers.tf`, `lambda/`). |
+| `terraform/environment/` | One environment: VPC, VM, data disk, Elastic IP, ECR repositories, IAM roles, the deploy workflow's IAM user (`github.tf`), the backups bucket (`backups.tf`), and the test players bucket and Lambda (`testplayers.tf`, `lambda/`). |
 | `deploy/compose.yaml` | The stack on the VM. Every environment uses the same file. |
 | `deploy/Caddyfile` | HTTPS and the three hostnames. |
 | `deploy/deploy.sh` | Fetches the stack files, writes `.env`, copies the test players, pulls images, restarts the stack and checks the Gateway. |
 | `deploy/sync-testplayers.sh` | Copies `testplayers.json` from S3 to the VM. Run by the Lambda, by deploy.sh and at boot. |
+| `deploy/postgres-backup.sh` | Dumps the database to the backups bucket every night (a systemd timer deploy.sh installs), lists the dumps, and restores one. |
 | `../../.github/workflows/deploy-aws.yml` | Builds and deploys, when you run it by hand from the environment's branch. |
 
 ## First-time setup (dev)
@@ -235,19 +238,21 @@ The first run takes longer: Caddy gets the certificates, and Postgres sets up th
 
 ### Backups and restoring the database
 
-- **The snapshots:** AWS takes a snapshot of the data disk every day at 08:00 UTC and keeps 7 (Terraform `snapshot_days`). The data disk holds Postgres and Caddy's certificates.
-- **Before something risky:** take a snapshot by hand with `aws ec2 create-snapshot --volume-id <data volume id>`.
-
-To restore:
-1. Stop the stack: `cd /opt/friendlyfire && sudo docker compose down`.
-2. In EC2 → Snapshots, create a volume from the snapshot, in the VM's availability zone.
-3. Detach the current data volume and attach the new one as `/dev/sdf`.
-4. Run `sudo mount -a`, then deploy again.
-5. Import the new volume into Terraform in place of the old one, so state matches: `terraform state rm aws_ebs_volume.data aws_volume_attachment.data`, then `terraform import aws_ebs_volume.data <new volume id>`, then apply.
+- **Two layers:** the data disk keeps Postgres (and Caddy's certificates) when the VM is rebuilt. On top of that, every night at about 08:00 UTC the VM dumps the database (`pg_dump`, custom format) to the `backup_bucket` output, as `postgres/<date>.dump`. Each dump is kept 14 days (Terraform `backup_days`). A night missed while the VM was off runs at the next boot.
+- **Is it working:** on the VM, `systemctl list-timers friendlyfire-postgres-backup` (next and last run) and `journalctl -u friendlyfire-postgres-backup` (the last run's output).
+- **Commands**, on the VM through Session Manager:
+  ```sh
+  sudo bash /opt/friendlyfire/postgres-backup.sh dev backup                 # a dump now, before something risky
+  sudo bash /opt/friendlyfire/postgres-backup.sh dev list
+  sudo bash /opt/friendlyfire/postgres-backup.sh dev restore latest         # or a name from list
+  ```
+- **A restore** stops the services that use the database, replaces its contents with the dump in one transaction (a failure changes nothing), and starts them again. Rooms in progress end, as with a deploy.
+- **Locally:** `aws s3 cp s3://<backup_bucket>/postgres/<name> .`, then `pg_restore -d <database> --clean --if-exists --no-owner <name>` loads real data into a local stack.
+- **A lost data disk:** `terraform apply` creates and attaches a new, empty one. On the VM, format and mount it: `sudo mkfs.ext4 -L ffdata /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<volume id without the dash>`, then `sudo mount -a && sudo mkdir -p /srv/friendlyfire/postgres /srv/friendlyfire/caddy/data /srv/friendlyfire/caddy/config`. Deploy, then restore the latest dump. (deploy.sh refuses to start while the disk isn't mounted, so Postgres never writes to the system disk by mistake.)
 
 ### Deleting the environment
 
-The data disk has `prevent_destroy`, so `terraform destroy` stops before it. Snapshot the disk first, remove the guard, then destroy. ECR images are deleted with the environment.
+The data disk has `prevent_destroy`, so `terraform destroy` stops before it. Take a last dump (`postgres-backup.sh dev backup`) and download it, remove the guard, then destroy. The backups bucket is deleted only once it's empty. ECR images are deleted with the environment.
 
 ## prod (later)
 
