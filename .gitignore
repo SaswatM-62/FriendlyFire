@@ -45,4 +45,13 @@ Thumbs.db
 # The mock RSO's real test players. testplayers.example.json is the committed example.
 services/mock-rso-service/testplayers.json
 
+# Terraform (infra/aws): provider downloads, state (kept in S3; the bootstrap stack's is
+# local) and each environment's variables. .terraform.lock.hcl is committed.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+
 # gen/ is NOT ignored: generated code is committed on purpose.

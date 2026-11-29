@@ -1,0 +1,13 @@
+# The test environment. Copy to dev.tfvars (gitignored) and set the region and domain:
+#   cp dev.tfvars.example dev.tfvars
+environment = "dev"
+# Your AWS project's region: `aws configure list` after `aws login`, or AWS Settings >
+# Project > Overview > Additional info. us-east-2, eu-north-1 or ap-southeast-2.
+region = "us-east-2"
+domain = "example.com"
+
+# Defaults, shown for reference:
+# availability_zone = ""  (<region>a)
+# instance_type     = "t4g.small"
+# data_volume_gb    = 20
+# snapshot_days     = 7

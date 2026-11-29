@@ -188,6 +188,8 @@ work, delete the comment in the same pull request.
 ### Branches, commits and pull requests
 
 - Branch from `main`: `feat/room-join`, `fix/scoring-ranks`, `chore/bump-node`.
+- `dev/main` is the test site's branch and `prod/main` (later) production's: merging into
+  them doesn't deploy by itself. See [Deploying to AWS](#deploying-to-aws).
 - Commit messages: `type(scope): summary`, with type `feat`, `fix`, `test`, `docs`,
   `refactor` or `chore`, and the service (or `repo`) as scope. Example:
   `feat(room-service): join a room by code`.
@@ -227,7 +229,9 @@ edit a migration that is already merged: add a new one.
 **Add an environment variable.** Add it to `.env.example` (leave secrets empty: real
 values never go in the repo), read it in the service's config (`application.yml`,
 `settings.py` or `internal/config`) and nowhere else, and tell the team to update their
-`.env`.
+`.env`. For the AWS environments, also add it to that service's `environment:` in
+`infra/aws/deploy/compose.yaml`; a value that differs per environment, or a secret, goes in
+SSM Parameter Store (`infra/aws/README.md`, step 4) before the next deploy.
 
 **Call a new service, database or API.** Inject the client through the constructor, and
 add it to the service's dependency health check (`config/HealthConfig.java`,
@@ -236,6 +240,26 @@ add it to the service's dependency health check (`config/HealthConfig.java`,
 **Bump a tool version.** Change `mise.toml`, then run `./scripts/check-versions.sh`: it
 lists the Dockerfiles, `go.mod` and `pom.xml` files that still need the same change.
 
+### Deploying to AWS
+
+The test site (`dev`) runs on one small EC2 VM with Docker Compose; production (`prod`)
+will be a second one later. Everything is in `infra/aws/`: Terraform for the
+infrastructure, and `deploy/` for what runs on the VM. `infra/aws/README.md` is the runbook
+(first-time setup, settings and secrets, logs, rollback, backups).
+
+- Deploy: `gh workflow run deploy-aws.yml --ref dev/main -f environment=dev`. The workflow
+  lives on `dev/main`, not `main`, so the Actions page has no Run button for it. It builds
+  the `prod` stage of every Dockerfile for arm64, pushes it to ECR and restarts the VM's
+  stack. Rooms in progress end, so deploy when nobody is playing.
+- Testers: upload `testplayers.json` to the environment's S3 config bucket. A Lambda
+  copies it to the VM, and the Gateway (invite list) and mock RSO pick it up within
+  seconds, without a deploy (`infra/aws/README.md`, step 5).
+- The `prod` Dockerfile stages are what runs there: keep them building
+  (`docker build --target prod -f <Dockerfile> .`) when you change a Dockerfile.
+- `make lint` runs `make tf-check` (Terraform fmt and validate, in Docker, no AWS
+  credentials). Never commit `*.tfvars` or Terraform state; `.terraform.lock.hcl` is
+  committed.
+
 ## 5. Coding guidelines
 
 ### Every service
@@ -243,6 +267,8 @@ lists the Dockerfiles, `go.mod` and `pom.xml` files that still need the same cha
 - **Config comes from environment variables only.** No hard-coded hosts, ports or
   secrets, and never commit `.env`. The one config file is the mock RSO's real test players
   (`services/mock-rso-service/testplayers.json`, gitignored): never commit those either.
+  On AWS it comes from the environment's S3 config bucket, and the Gateway also reads it
+  as the invite list (`INVITED_EMAILS_FILE`); both services re-read it when it changes.
 - **Inject dependencies through constructors.** Objects are wired in one place per
   service: `config/` in Java, `bootstrap.py` in Python, `cmd/<service>/main.go` in Go.
   No globals, no field injection.

@@ -51,7 +51,7 @@ COPY services/room-service/src src
 RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -ntp -q -DskipTests package \
     && cp target/room-service-*.jar /tmp/app.jar
 
-# ---------- prod: slim runtime, non-root (nothing uses it yet) ----------
+# ---------- prod: slim runtime, non-root (deployed by infra/aws) ----------
 FROM eclipse-temurin:21.0.12.1_1-jre AS prod
 RUN userdel --remove ubuntu 2>/dev/null || true; useradd --system --uid 10001 app
 COPY --from=build /tmp/app.jar /app/app.jar

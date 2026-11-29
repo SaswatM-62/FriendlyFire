@@ -10,6 +10,7 @@
 #   node   -> frontend/Dockerfile (node tag), .github/workflows/e2e.yml
 #   buf    -> Makefile (BUF_IMAGE)
 #   golangci-lint -> services/*/Dockerfile (Go services)
+#   terraform -> Makefile (tf-check reads it from here), .github/workflows/ci.yml
 # CI installs these with jdx/mise-action. Maven comes from ./mvnw, not mise.
 #
 # See README.md "Local tools with mise" for setup and isolation rules.
@@ -23,3 +24,5 @@ uv = "0.13.5"
 node = "24.22.1"
 buf = "1.75.0"
 golangci-lint = "2.15.0"
+# The AWS stacks in infra/aws (`make tf-check` runs it in Docker; apply with this one).
+terraform = "1.17.2"

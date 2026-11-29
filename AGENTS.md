@@ -27,6 +27,7 @@ services/mock-rso-service              Go net/http :8090, stands in for Riot Sig
 frontend/                              Next.js (App Router, TypeScript) :3000
 e2e/                                   Playwright end-to-end tests
 infra/local/postgres/init/             creates the database and schemas
+infra/aws/                             AWS test (dev) / prod VMs: terraform/, deploy/ (compose, Caddy, deploy.sh)
 compose.yaml, Makefile, mise.toml      local dev; mise.toml pins every tool version
 ```
 
@@ -52,7 +53,8 @@ make proto              buf lint + buf generate (in Docker)
 make test [s=<svc>]     unit tests, inside the dev containers
 make test-integration   Testcontainers / WireMock tests (Docker socket mounted)
 make e2e                Playwright against a running `make up`
-make lint               ruff, mypy, go vet, golangci-lint, ESLint, tsc, buf lint, version check
+make lint               ruff, mypy, go vet, golangci-lint, ESLint, tsc, buf lint, terraform, version check
+make tf-check           terraform fmt + validate for infra/aws (in Docker, no AWS credentials)
 make coverage           unit tests + coverage reports
 ```
 
@@ -61,9 +63,13 @@ make coverage           unit tests + coverage reports
 - **Never edit `gen/` by hand.** After changing a `.proto`, run `make proto` and commit
   the result. Contract changes (`proto/`, `gen/`) need a project manager's approval;
   CI's `buf breaking` only lets a break through when a PM adds the `breaking-change` label.
-- **Config comes from environment variables only** (`.env`, copied from `.env.example`).
+- **Config comes from environment variables only** (`.env`, copied from `.env.example`;
+  on AWS, SSM Parameter Store via `infra/aws/deploy/deploy.sh`). A new variable also goes
+  in that service's `environment:` in `infra/aws/deploy/compose.yaml`.
   Never commit secrets or `.env`. The one config file is the mock RSO's real test players
   (`services/mock-rso-service/testplayers.json`, gitignored): never commit those either.
+  On AWS it comes from the environment's S3 config bucket, and the Gateway also reads it
+  as the invite list (`INVITED_EMAILS_FILE`); both services re-read it when it changes.
 - **Inject dependencies through constructors.** No field injection, no globals; wiring
   happens in one place per service (`config/` in Java, `bootstrap.py`, `cmd/<svc>/main.go`).
 - **Every change comes with tests**: unit tests by default, integration tests when it
@@ -83,6 +89,9 @@ make coverage           unit tests + coverage reports
   endings; no file names that differ only by case.
 - **Versions live in `mise.toml`.** When you bump a tool, bump the Dockerfiles, `go.mod`
   and `pom.xml` too; `scripts/check-versions.sh` (in `make lint`) catches mismatches.
+- **AWS:** `dev` (the test site) deploys from `dev/main`, `prod` later from `prod/main`, by
+  running the "Deploy to AWS" workflow by hand (`infra/aws/README.md`). The `prod` stage of
+  every Dockerfile is what runs there. Never commit `*.tfvars` or Terraform state.
 - Mark planned work with `// TODO(ff): <summary>` (or `#`) followed by `- ` checklist
   lines, and add a card for it on the project board. When you finish the work, delete
   the comment.

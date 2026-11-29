@@ -35,7 +35,7 @@ ARG NEXT_PUBLIC_GATEWAY_URL=http://localhost:8080
 ARG NEXT_PUBLIC_WS_URL=ws://localhost:8080/ws
 RUN npm run build
 
-# ---------- prod: slim runtime, non-root (nothing uses it yet) ----------
+# ---------- prod: slim runtime, non-root (deployed by infra/aws) ----------
 FROM node:24.22.1-slim AS prod
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
 WORKDIR /app

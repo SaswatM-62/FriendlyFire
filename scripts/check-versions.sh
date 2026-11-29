@@ -61,6 +61,13 @@ done
 expect frontend/Dockerfile "node:${node}-slim" "node = $node"
 expect frontend/package.json "\"node\": \"${node}\"" "node = $node"
 
+# The AWS stack runs the same Postgres as local development.
+postgres_image=$(sed -n 's/^ *image: *\(postgres:.*\)$/\1/p' compose.yaml | head -n 1)
+if ! grep -qF -- "image: ${postgres_image}" infra/aws/deploy/compose.yaml; then
+  echo "MISMATCH: infra/aws/deploy/compose.yaml should use ${postgres_image} (as compose.yaml does)"
+  failures=$((failures + 1))
+fi
+
 for workflow in .github/workflows/*.yml; do
   [ -f "$workflow" ] || continue
   if grep -qE 'actions/setup-(java|go|node|python)' "$workflow"; then

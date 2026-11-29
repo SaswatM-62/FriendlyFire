@@ -1,0 +1,42 @@
+# HTTPS in front of the containers (compose.prod.yaml). Caddy gets and renews the
+# Let's Encrypt certificates itself; the three names must point at the VM's Elastic IP
+# (infra/aws/README.md, "DNS"). WebSockets (api.<domain>/ws) are proxied as they are.
+{
+	email {$ACME_EMAIL}
+}
+
+(common) {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	log {
+		output stdout
+		format console
+	}
+}
+
+# The site.
+app.{$DOMAIN} {
+	import common
+	reverse_proxy frontend:3000
+}
+
+# The Gateway: REST under /api, STOMP over WebSocket at /ws. The Gateway trusts the
+# X-Forwarded-* headers Caddy sets (server.forward-headers-strategy: native).
+api.{$DOMAIN} {
+	import common
+	reverse_proxy gateway-service:8080
+}
+
+# The mock Riot Sign-On page, until Riot approves the real one (FF-614).
+rso.{$DOMAIN} {
+	import common
+	reverse_proxy mock-rso-service:8090
+}
+
+# Anything else (the bare domain, the IP): to the site.
+http:// {
+	redir https://app.{$DOMAIN}{uri} permanent
+}

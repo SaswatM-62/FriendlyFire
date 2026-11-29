@@ -19,13 +19,18 @@ INTEGRATION_SERVICES := account-service scoring-service match-data-service
 # Services that have linters or type checkers (Java has none yet).
 LINT_SERVICES := $(PYTHON_SERVICES) $(GO_SERVICES) frontend
 
-# Versions are pinned in one place: Buf in mise.toml, Playwright in e2e/package.json.
+# Versions are pinned in one place: Buf and Terraform in mise.toml, Playwright in e2e/package.json.
 BUF_VERSION        := $(shell sed -n 's/^buf *= *"\(.*\)"/\1/p' mise.toml)
+TERRAFORM_VERSION  := $(shell sed -n 's/^terraform *= *"\(.*\)"/\1/p' mise.toml)
 PLAYWRIGHT_VERSION := $(shell sed -n 's/.*"@playwright\/test": *"\([0-9.]*\)".*/\1/p' e2e/package.json 2>/dev/null)
 
 # Buf runs as you (not root) so the files it writes under gen/ belong to you.
 BUF := docker run --rm --user "$$(id -u):$$(id -g)" -e BUF_CACHE_DIR=/tmp/buf \
 	-v "$(CURDIR):/workspace" -w /workspace bufbuild/buf:$(BUF_VERSION)
+
+# Terraform for the AWS stacks (infra/aws), as you and without AWS credentials: format
+# and validate only. Applying uses your own Terraform and AWS sign-in (infra/aws/README.md).
+TF_STACKS := infra/aws/terraform/bootstrap infra/aws/terraform/environment
 
 # The language of a service: $(call lang,account-service) -> java
 lang = $(if $(filter $(1),$(JAVA_SERVICES)),java,$(if $(filter $(1),$(PYTHON_SERVICES)),python,$(if $(filter $(1),$(GO_SERVICES)),go,node)))
@@ -58,7 +63,7 @@ each = $(foreach svc,$(1),$(call in_dev,$(svc),$($(2)_$(call lang,$(svc))),$(3))
 # repo first keeps them yours, so a local `npm install` still works.
 MOUNT_POINTS := frontend/node_modules e2e/node_modules
 
-.PHONY: help proto build up down ps logs test test-integration e2e lint coverage clean mount-points
+.PHONY: help proto build up down ps logs test test-integration e2e lint tf-check coverage clean mount-points
 
 help: ## List the targets
 	@echo 'Usage: make <target> [s="service ..."]'
@@ -105,10 +110,20 @@ e2e: mount-points ## Playwright smoke tests against the running stack (run `make
 		mcr.microsoft.com/playwright:v$(PLAYWRIGHT_VERSION)-noble \
 		sh -c 'npm ci --no-audit --no-fund && npx playwright test'
 
-lint: mount-points ## Every linter and type checker (buf, ruff, mypy, go vet, golangci-lint, ESLint, tsc)
+lint: mount-points ## Every linter and type checker (buf, ruff, mypy, go vet, golangci-lint, ESLint, tsc, terraform)
 	$(BUF) lint proto
 	@$(call each,$(or $(s),$(LINT_SERVICES)),LINT)
+	@$(MAKE) --no-print-directory tf-check
 	./scripts/check-versions.sh
+
+tf-check: ## Terraform fmt and validate for infra/aws (no AWS credentials needed)
+	@for stack in $(TF_STACKS); do \
+		echo "terraform: $$stack"; \
+		docker run --rm --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e TF_DATA_DIR=/tmp/.tf \
+			-v "$(CURDIR)/$$stack:/tf" -w /tf --entrypoint sh hashicorp/terraform:$(TERRAFORM_VERSION) \
+			-c 'terraform fmt -check -diff && terraform init -backend=false -input=false -lockfile=readonly > /dev/null && terraform validate -no-color' \
+			|| exit 1; \
+	done
 
 coverage: mount-points ## Unit tests with coverage reports (s=<svc> for one)
 	@$(call each,$(or $(s),$(APP_SERVICES)),COVERAGE)

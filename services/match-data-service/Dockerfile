@@ -47,7 +47,7 @@ COPY services/match-data-service ./
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags="-s -w" -o /out/match-data-service ./cmd/match-data-service
 
-# ---------- prod: just the binary, non-root (nothing uses it yet) ----------
+# ---------- prod: just the binary, non-root (deployed by infra/aws) ----------
 FROM scratch AS prod
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/match-data-service /match-data-service

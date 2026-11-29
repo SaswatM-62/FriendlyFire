@@ -45,7 +45,7 @@ RUN uv sync --frozen --no-dev --no-install-project --no-editable
 COPY services/scoring-service/src src
 RUN uv sync --frozen --no-dev --no-editable
 
-# ---------- prod: slim runtime, non-root (nothing uses it yet) ----------
+# ---------- prod: slim runtime, non-root (deployed by infra/aws) ----------
 FROM python:3.12.15-slim AS prod
 RUN useradd --system --uid 10001 app
 COPY --from=build /opt/venv /opt/venv

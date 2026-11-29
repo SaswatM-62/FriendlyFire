@@ -33,6 +33,7 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       proto: ${{ steps.filter.outputs.proto }}
       docker: ${{ steps.filter.outputs.docker }}
+      terraform: ${{ steps.filter.outputs.terraform }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -80,6 +81,10 @@ jobs:
               - "**/go.sum"
               - "**/package.json"
               - "**/package-lock.json"
+            terraform:
+              - "infra/aws/**"
+              - "Makefile"
+              - "mise.toml"
 
   versions:
     name: Versions match mise.toml
@@ -314,10 +319,20 @@ jobs:
             *.cache-from=type=gha,scope=prod-${{ matrix.runner }}
             *.cache-to=type=gha,mode=max,scope=prod-${{ matrix.runner }}
 
+  terraform:
+    name: Terraform (infra/aws)
+    needs: changes
+    if: needs.changes.outputs.terraform == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # fmt and validate in the pinned Terraform image; no AWS credentials.
+      - run: make tf-check
+
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, versions, java, python, go, frontend, proto, docker]
+    needs: [changes, versions, java, python, go, frontend, proto, docker, terraform]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed (jobs skipped by the paths filter count as passed)

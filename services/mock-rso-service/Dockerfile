@@ -40,7 +40,7 @@ COPY services/mock-rso-service ./
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -ldflags="-s -w" -o /out/mock-rso-service ./cmd/mock-rso-service
 
-# ---------- prod: just the binary, non-root (nothing uses it yet) ----------
+# ---------- prod: just the binary, non-root (deployed by infra/aws) ----------
 FROM scratch AS prod
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/mock-rso-service /mock-rso-service

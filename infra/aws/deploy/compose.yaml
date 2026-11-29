@@ -1,0 +1,185 @@
+# The stack on an AWS test or production VM (infra/aws/README.md). deploy.sh writes .env
+# next to this file from SSM Parameter Store (<parameter path>/env/*), then runs
+# `docker compose up -d`. The same file serves every environment (dev now, prod later):
+# what differs lives in that .env (DOMAIN, secrets, REGISTRY, IMAGE_PREFIX, IMAGE_TAG).
+#
+# Images are the prod stages of each Dockerfile, built for arm64 by
+# .github/workflows/deploy-aws.yml and pulled from ECR. Only Caddy is published: it ends
+# HTTPS for app.<domain>, api.<domain> and rso.<domain> and proxies to the containers.
+#
+# The VM has 2 GB of memory and a 2 GB swap file. Each service gets a memory limit and the
+# JVMs a small heap, so one service can't starve the others. If one is killed for
+# memory, `docker compose ps` shows it restarting: raise its limit and lower another.
+
+name: friendlyfire
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-jvm: &jvm
+  # Small heaps for a 2 GB VM: serial GC, C1 only, capped metaspace and code cache.
+  JAVA_TOOL_OPTIONS: >-
+    -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k
+    -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=48m -XX:MaxRAMPercentage=60
+
+x-postgres-env: &postgres-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: friendlyfire
+  POSTGRES_USER: friendlyfire
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing POSTGRES_PASSWORD in SSM Parameter Store}
+
+services:
+  caddy:
+    <<: *service
+    image: caddy:2.11.9-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?missing DOMAIN in SSM Parameter Store}
+      ACME_EMAIL: ${ACME_EMAIL:?missing ACME_EMAIL in SSM Parameter Store}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /srv/friendlyfire/caddy/data:/data
+      - /srv/friendlyfire/caddy/config:/config
+    mem_limit: 64m
+    depends_on:
+      - frontend
+      - gateway-service
+      - mock-rso-service
+
+  postgres:
+    <<: *service
+    image: postgres:16.15-alpine
+    environment:
+      POSTGRES_DB: friendlyfire
+      POSTGRES_USER: friendlyfire
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing POSTGRES_PASSWORD in SSM Parameter Store}
+    # Small settings for a 2 GB VM shared with everything else.
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=50", "-c", "work_mem=2MB"]
+    volumes:
+      # The data volume (a separate EBS disk, snapshotted daily) is mounted at /srv/friendlyfire.
+      - /srv/friendlyfire/postgres:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U friendlyfire -d friendlyfire"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  gateway-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/gateway-service:${IMAGE_TAG:?}
+    environment:
+      <<: *jvm
+      # The production rules (invite-only, admin-only health and docs) on every AWS
+      # environment, test included (PM decision, 2026-11-28).
+      APP_ENV: ${APP_ENV:-prod}
+      ACCOUNT_GRPC_ADDR: account-service:9091
+      ROOM_GRPC_ADDR: room-service:9092
+      SCORING_GRPC_ADDR: scoring-service:9094
+      FRONTEND_ORIGIN: https://app.${DOMAIN}
+      AUTH0_ISSUER_URI: ${AUTH0_ISSUER_URI:?missing AUTH0_ISSUER_URI in SSM Parameter Store}
+      AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:?missing AUTH0_AUDIENCE in SSM Parameter Store}
+      AUTH0_CLAIM_NAMESPACE: ${AUTH0_CLAIM_NAMESPACE:-https://friendlyfire.dev/}
+      INVITE_ONLY: ${INVITE_ONLY:-true}
+      # The invite list is the test players' emails, re-read when the file changes.
+      INVITED_EMAILS_FILE: /config/testplayers.json
+    volumes:
+      # The folder, not the file: the file is replaced on each upload, and a single-file
+      # mount would keep showing the old one.
+      - ./config:/config:ro
+    mem_limit: 384m
+    depends_on:
+      - account-service
+      - room-service
+      - scoring-service
+
+  account-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/account-service:${IMAGE_TAG:?}
+    environment:
+      <<: [*jvm, *postgres-env]
+      MATCHDATA_GRPC_ADDR: match-data-service:9095
+      SCORING_GRPC_ADDR: scoring-service:9094
+      MOCK_RSO_URL: http://mock-rso-service:8090
+      MOCK_RSO_BROWSER_URL: https://rso.${DOMAIN}
+    mem_limit: 320m
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  room-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/room-service:${IMAGE_TAG:?}
+    environment:
+      <<: *jvm
+      ACCOUNT_GRPC_ADDR: account-service:9091
+      QUIZ_GRPC_ADDR: quiz-engine-service:9093
+      SCORING_GRPC_ADDR: scoring-service:9094
+    mem_limit: 320m
+
+  quiz-engine-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/quiz-engine-service:${IMAGE_TAG:?}
+    environment:
+      MATCHDATA_GRPC_ADDR: match-data-service:9095
+    mem_limit: 192m
+
+  scoring-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/scoring-service:${IMAGE_TAG:?}
+    environment:
+      <<: *postgres-env
+    mem_limit: 160m
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  match-data-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/match-data-service:${IMAGE_TAG:?}
+    environment:
+      <<: *postgres-env
+      MATCH_SOURCE: henrikdev
+      HENRIKDEV_API_KEY: ${HENRIKDEV_API_KEY:?missing HENRIKDEV_API_KEY in SSM Parameter Store}
+    mem_limit: 128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  mock-rso-service:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/mock-rso-service:${IMAGE_TAG:?}
+    environment:
+      MOCK_RSO_PLAYERS_FILE: /config/testplayers.json
+      MOCK_RSO_REDIRECT_URIS: https://app.${DOMAIN}/link/riot/callback
+      HENRIKDEV_API_KEY: ${HENRIKDEV_API_KEY:?missing HENRIKDEV_API_KEY in SSM Parameter Store}
+    volumes:
+      # testplayers.json, copied from the environment's S3 config bucket by
+      # sync-testplayers.sh (never in the repo). Re-read when it changes.
+      - ./config:/config:ro
+    mem_limit: 64m
+
+  frontend:
+    <<: *service
+    image: ${REGISTRY:?}/${IMAGE_PREFIX:?}/frontend:${IMAGE_TAG:?}
+    environment:
+      APP_BASE_URL: https://app.${DOMAIN}
+      AUTH0_DOMAIN: ${AUTH0_DOMAIN:?missing AUTH0_DOMAIN in SSM Parameter Store}
+      AUTH0_CLIENT_ID: ${AUTH0_CLIENT_ID:?missing AUTH0_CLIENT_ID in SSM Parameter Store}
+      AUTH0_CLIENT_SECRET: ${AUTH0_CLIENT_SECRET:?missing AUTH0_CLIENT_SECRET in SSM Parameter Store}
+      AUTH0_SECRET: ${AUTH0_SECRET:?missing AUTH0_SECRET in SSM Parameter Store}
+      AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:?missing AUTH0_AUDIENCE in SSM Parameter Store}
+      NODE_OPTIONS: --max-old-space-size=160
+    mem_limit: 256m

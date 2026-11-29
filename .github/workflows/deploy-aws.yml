@@ -1,0 +1,170 @@
+# Builds the prod images for arm64, pushes them to ECR and deploys them on the
+# environment's VM through SSM (infra/aws/README.md). Run by hand from the environment's
+# branch: dev from dev/main (the test site); prod from prod/main, later.
+#
+#   gh workflow run deploy-aws.yml --ref dev/main -f environment=dev
+#
+# Needs, in the repository's GitHub environment of the same name (Settings > Environments):
+#   variables AWS_REGION (the AWS project's region), AWS_INSTANCE_ID (a Terraform output)
+#   and DOMAIN; secrets AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, the access key of the
+#   environment's deploy user (Terraform output deploy_user). AWS projects block OIDC
+#   providers, so the job can't sign in with GitHub's OIDC token.
+name: Deploy to AWS
+
+on:
+  # This file lives on the environment branches, not on main. GitHub only knows a workflow
+  # that isn't on the default branch once it has run, so a push that changes this file
+  # starts a run that skips every job. That registers it for `gh workflow run`; it never
+  # deploys.
+  push:
+    branches: [dev/main]
+    paths: [.github/workflows/deploy-aws.yml]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment (must be run from its branch, dev/main for dev)
+        type: choice
+        options: [dev]
+        default: dev
+      image_tag:
+        description: "Redeploy an earlier build: its full 40-character commit SHA (empty: build this commit)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.image_tag || github.sha }}
+
+jobs:
+  check:
+    name: Check the branch
+    # Deploys are only ever started by hand; build and deploy need this job.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: The environment's branch only
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          expected="refs/heads/${ENVIRONMENT}/main"
+          if [ "${GITHUB_REF}" != "${expected}" ]; then
+            echo "::error::${ENVIRONMENT} deploys from ${expected#refs/heads/}, not ${GITHUB_REF#refs/heads/}."
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.service }}
+    needs: check
+    if: inputs.image_tag == ''
+    # Native arm64 (the VM is Graviton): no emulation, no --platform.
+    runs-on: ubuntu-24.04-arm
+    environment: ${{ inputs.environment }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { service: gateway-service, dockerfile: services/gateway-service/Dockerfile }
+          - { service: account-service, dockerfile: services/account-service/Dockerfile }
+          - { service: room-service, dockerfile: services/room-service/Dockerfile }
+          - { service: quiz-engine-service, dockerfile: services/quiz-engine-service/Dockerfile }
+          - { service: scoring-service, dockerfile: services/scoring-service/Dockerfile }
+          - { service: match-data-service, dockerfile: services/match-data-service/Dockerfile }
+          - { service: mock-rso-service, dockerfile: services/mock-rso-service/Dockerfile }
+          - { service: frontend, dockerfile: frontend/Dockerfile }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: prod
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/friendlyfire-${{ inputs.environment }}/${{ matrix.service }}:${{ env.TAG }}
+          # The browser reaches the Gateway here; built into the page (frontend only).
+          build-args: |
+            NEXT_PUBLIC_GATEWAY_URL=https://api.${{ vars.DOMAIN }}
+            NEXT_PUBLIC_WS_URL=wss://api.${{ vars.DOMAIN }}/ws
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          provenance: false
+
+  deploy:
+    name: Deploy ${{ inputs.environment }}
+    needs: [check, build]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ inputs.environment }}
+      url: https://app.${{ vars.DOMAIN }}
+    steps:
+      # The stack files at the commit being deployed (an earlier one when rolling back).
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Run deploy.sh on the VM
+        env:
+          INSTANCE_ID: ${{ vars.AWS_INSTANCE_ID }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          # The stack files travel inside the SSM command (a few KB), so the VM never
+          # reads from GitHub and the repository can be private.
+          mkdir -p bundle/postgres-init
+          cp infra/aws/deploy/compose.yaml infra/aws/deploy/Caddyfile infra/aws/deploy/deploy.sh \
+            infra/aws/deploy/sync-testplayers.sh bundle/
+          cp infra/local/postgres/init/01-schemas.sh bundle/postgres-init/
+          payload=$(tar -czf - -C bundle . | base64 -w0)
+          echo "Stack files: ${#payload} bytes"
+          # About 6 KB today. SSM limits the size of a command; stay far below it.
+          if [ "${#payload}" -gt 32768 ]; then
+            echo "::error::The stack files are over 32 KB packed: ship them through S3 instead."
+            exit 1
+          fi
+          release=/opt/friendlyfire/release
+          command="mkdir -p ${release} && echo ${payload} | base64 -d | tar -xzf - -C ${release} && bash ${release}/deploy.sh ${ENVIRONMENT} ${TAG}"
+          id=$(aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name AWS-RunShellScript \
+            --comment "FriendlyFire ${ENVIRONMENT} ${TAG:0:12}" \
+            --parameters "$(jq -n --arg c "${command}" '{commands: [$c], executionTimeout: ["900"]}')" \
+            --query Command.CommandId --output text)
+          echo "SSM command ${id}"
+          while :; do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "${id}" --instance-id "${INSTANCE_ID}" \
+              --query Status --output text 2> /dev/null || echo Pending)
+            case "${status}" in
+              Pending|InProgress|Delayed) continue ;;
+            esac
+            break
+          done
+          aws ssm get-command-invocation --command-id "${id}" --instance-id "${INSTANCE_ID}" \
+            --query StandardOutputContent --output text
+          aws ssm get-command-invocation --command-id "${id}" --instance-id "${INSTANCE_ID}" \
+            --query StandardErrorContent --output text >&2
+          echo "Deploy: ${status}"
+          [ "${status}" = Success ]
+      - name: Check it's reachable
+        env:
+          DOMAIN: ${{ vars.DOMAIN }}
+        run: |
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "https://api.${DOMAIN}/api/health"
+          curl -fsS -o /dev/null --retry 6 --retry-delay 10 --retry-all-errors "https://app.${DOMAIN}/"
