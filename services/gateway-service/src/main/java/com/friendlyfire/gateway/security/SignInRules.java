@@ -2,7 +2,6 @@ package com.friendlyfire.gateway.security;
 
 import com.friendlyfire.gateway.web.ApiException;
 import com.friendlyfire.gateway.web.ErrorCodes;
-import java.util.Locale;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.oauth2.jwt.Jwt;
 
@@ -14,10 +13,12 @@ public final class SignInRules {
 
     private final AuthSettings settings;
     private final TokenClaims claims;
+    private final InviteList invites;
 
-    public SignInRules(AuthSettings settings, TokenClaims claims) {
+    public SignInRules(AuthSettings settings, TokenClaims claims, InviteList invites) {
         this.settings = settings;
         this.claims = claims;
+        this.invites = invites;
     }
 
     /**
@@ -30,8 +31,7 @@ public final class SignInRules {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCodes.EMAIL_NOT_VERIFIED,
                     "Verify your email address, then sign in again.");
         }
-        if (settings.inviteListApplies() && !claims.isAdmin(jwt)
-                && !settings.invitedEmails().contains(claims.email(jwt).toLowerCase(Locale.ROOT))) {
+        if (settings.inviteListApplies() && !claims.isAdmin(jwt) && !invites.contains(claims.email(jwt))) {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCodes.INVITE_ONLY, "FriendlyFire is invite-only for now.");
         }
     }

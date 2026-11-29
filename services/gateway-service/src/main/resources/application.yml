@@ -58,3 +58,6 @@ friendlyfire:
   # Before Riot approves us, production lets in only these emails, plus admins (FF-618).
   invite-only: ${INVITE_ONLY:true}
   invited-emails: ${INVITED_EMAILS:}
+  # Also lets in every email in this test player file (the mock RSO's list), re-read when it
+  # changes. The AWS test site sets it; blank locally.
+  invited-emails-file: ${INVITED_EMAILS_FILE:}

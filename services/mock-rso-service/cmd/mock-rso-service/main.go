@@ -19,6 +19,9 @@ import (
 
 const serviceName = "mock-rso-service"
 
+// playersRecheck is how often the test players file is checked for changes.
+const playersRecheck = 10 * time.Second
+
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)).With("service", serviceName))
 	if err := run(); err != nil {
@@ -32,20 +35,30 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	players, err := loadPlayers(cfg)
+	var accounts rso.AccountLookup
+	if cfg.HenrikDevAPIKey != "" {
+		accounts = lookup.NewHenrikDev(cfg.HenrikDevBaseURL, cfg.HenrikDevAPIKey, &http.Client{Timeout: 10 * time.Second})
+	}
+	list := rso.NewPlayerList(nil)
+	reloader := rso.NewReloader(cfg.PlayersFile, list, accounts)
+	players, err := loadPlayers(cfg.PlayersFile, accounts)
 	if err != nil {
 		return err
 	}
+	list.Set(players)
 	if missing := rso.WithoutEmail(players); missing > 0 {
 		slog.Warn("some test players have no email, so nobody can link them", "count", missing)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	// A changed file (a new list uploaded on the AWS test site, or an edit locally) is
+	// picked up without a restart.
+	go reloader.Run(ctx, playersRecheck)
 
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.HTTPPort),
-		Handler:           rso.NewHandler(players, cfg.RedirectURIs, time.Now),
+		Handler:           rso.NewHandler(list, cfg.RedirectURIs, time.Now),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -63,22 +76,18 @@ func run() error {
 	return nil
 }
 
-// loadPlayers reads the test players, looking up missing PUUIDs through HenrikDev when
-// HENRIKDEV_API_KEY is set. A player whose lookup fails is left out and logged.
-func loadPlayers(cfg config.Config) ([]rso.Player, error) {
-	var accounts rso.AccountLookup
-	if cfg.HenrikDevAPIKey != "" {
-		accounts = lookup.NewHenrikDev(cfg.HenrikDevBaseURL, cfg.HenrikDevAPIKey, &http.Client{Timeout: 10 * time.Second})
-	}
+// loadPlayers reads the test players, looking up missing PUUIDs through accounts
+// (nil when HENRIKDEV_API_KEY isn't set). A player whose lookup fails is left out and logged.
+func loadPlayers(path string, accounts rso.AccountLookup) ([]rso.Player, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	loaded, err := rso.LoadPlayers(ctx, cfg.PlayersFile, accounts)
+	loaded, err := rso.LoadPlayers(ctx, path, accounts)
 	if err != nil {
 		return nil, err
 	}
 	for _, left := range loaded.LeftOut {
 		slog.Warn("test player left out: couldn't look up their puuid", "player", left.Position, "riot_id", left.RiotID, "reason", left.Reason)
 	}
-	slog.Info("test players loaded", "file", cfg.PlayersFile, "count", len(loaded.Players), "puuids_looked_up", loaded.LookedUp)
+	slog.Info("test players loaded", "file", path, "count", len(loaded.Players), "puuids_looked_up", loaded.LookedUp)
 	return loaded.Players, nil
 }

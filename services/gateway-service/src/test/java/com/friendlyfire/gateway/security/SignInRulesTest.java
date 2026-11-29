@@ -5,11 +5,15 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 import com.friendlyfire.gateway.web.ApiException;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.oauth2.jwt.Jwt;
+import tools.jackson.databind.json.JsonMapper;
 
 class SignInRulesTest {
 
@@ -48,8 +52,21 @@ class SignInRulesTest {
         assertThatCode(() -> rules("prod").check(player("pm@example.com", true, true))).doesNotThrowAnyException();
     }
 
+    @Test
+    void aMissingEmailClaimIsNotInvited() {
+        Jwt noEmail = Jwt.withTokenValue("t").header("alg", "RS256").subject("auth0|x").issuedAt(Instant.now())
+                .claim(NS + "email_verified", true).build();
+
+        ApiException error = catchThrowableOfType(ApiException.class, () -> rules("prod").check(noEmail));
+
+        assertThat(error.code()).isEqualTo("INVITE_ONLY");
+    }
+
     private static SignInRules rules(String appEnv) {
-        return new SignInRules(AuthSettings.of("", "aud", NS, appEnv, true, "sam@example.com"), CLAIMS);
+        AuthSettings settings = AuthSettings.of("", "aud", NS, appEnv, true, "sam@example.com");
+        InviteList invites = new InviteList(settings.invitedEmails(), Optional.empty(), JsonMapper.builder().build(),
+                Clock.systemUTC(), Duration.ofSeconds(10));
+        return new SignInRules(settings, CLAIMS, invites);
     }
 
     private static Jwt player(String email, boolean verified, boolean admin) {

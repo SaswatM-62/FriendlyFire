@@ -64,7 +64,7 @@ type reply struct {
 func newMock(t *testing.T) *mock {
 	t.Helper()
 	clock := &fakeClock{now: time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)}
-	server := httptest.NewServer(rso.NewHandler([]rso.Player{sam, alex, nomail}, []string{callback, callbackWithQuery}, clock.Now))
+	server := httptest.NewServer(rso.NewHandler(rso.NewPlayerList([]rso.Player{sam, alex, nomail}), []string{callback, callbackWithQuery}, clock.Now))
 	t.Cleanup(server.Close)
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &mock{t: t, url: server.URL, client: client, clock: clock}

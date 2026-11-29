@@ -91,14 +91,14 @@ var signInPage = template.Must(template.New("sign-in").Parse(`<!doctype html>
 `))
 
 type handler struct {
-	players      []Player
+	players      *PlayerList
 	redirectURIs []string
 	store        *store
 }
 
 // NewHandler returns every route of the mock. /authorize only sends the browser back to
 // redirectURIs (exact match); now is time.Now outside tests.
-func NewHandler(players []Player, redirectURIs []string, now func() time.Time) http.Handler {
+func NewHandler(players *PlayerList, redirectURIs []string, now func() time.Time) http.Handler {
 	h := &handler{players: players, redirectURIs: redirectURIs, store: newStore(now)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
@@ -191,14 +191,15 @@ func (h *handler) check(riotID, email string) (Player, int, string) {
 	if !ok {
 		return Player{}, http.StatusBadRequest, "Enter your Riot ID with its tag, like TheLaw#6391."
 	}
-	i := slices.IndexFunc(h.players, func(p Player) bool {
+	players := h.players.Players()
+	i := slices.IndexFunc(players, func(p Player) bool {
 		return strings.EqualFold(p.GameName, gameName) && strings.EqualFold(p.TagLine, tagLine)
 	})
 	if i < 0 {
 		return Player{}, http.StatusBadRequest,
 			"There's no test player with the Riot ID " + riotID + ". Check the spelling and the tag."
 	}
-	player := h.players[i]
+	player := players[i]
 	if player.Email == "" {
 		return Player{}, http.StatusForbidden,
 			player.RiotID() + " has no email assigned in the test player list, so it can't be linked yet."

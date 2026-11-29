@@ -4,6 +4,7 @@ import com.friendlyfire.gateway.protection.RequestSizeFilter;
 import com.friendlyfire.gateway.security.AudienceValidator;
 import com.friendlyfire.gateway.security.AuthSettings;
 import com.friendlyfire.gateway.security.JsonErrorWriter;
+import com.friendlyfire.gateway.security.InviteList;
 import com.friendlyfire.gateway.security.SignInRules;
 import com.friendlyfire.gateway.security.SignInRulesFilter;
 import com.friendlyfire.gateway.security.TokenClaims;
@@ -11,10 +12,12 @@ import com.friendlyfire.gateway.security.UserResolver;
 import com.friendlyfire.gateway.web.ApiErrors;
 import com.friendlyfire.proto.friendlyfire.account.v1.AccountServiceGrpc.AccountServiceBlockingStub;
 import jakarta.servlet.DispatcherType;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -83,6 +86,8 @@ public class SecurityConfig {
     private static final String[] DOCS = {"/api/docs", "/api/docs/**", "/api/swagger-ui/**"};
     /** How long a signed-in user's Account record is reused before asking Account again. */
     private static final Duration USER_CACHE = Duration.ofMinutes(5);
+    /** How often the invite list's test player file is checked for changes. */
+    private static final Duration INVITE_FILE_RECHECK = Duration.ofSeconds(10);
 
     @Bean
     AuthSettings authSettings(
@@ -101,8 +106,18 @@ public class SecurityConfig {
     }
 
     @Bean
-    SignInRules signInRules(AuthSettings settings, TokenClaims claims) {
-        return new SignInRules(settings, claims);
+    InviteList inviteList(
+            AuthSettings settings,
+            @Value("${friendlyfire.invited-emails-file}") String invitedEmailsFile,
+            JsonMapper json,
+            Clock clock) {
+        Optional<Path> file = invitedEmailsFile.isBlank() ? Optional.empty() : Optional.of(Path.of(invitedEmailsFile.strip()));
+        return new InviteList(settings.invitedEmails(), file, json, clock, INVITE_FILE_RECHECK);
+    }
+
+    @Bean
+    SignInRules signInRules(AuthSettings settings, TokenClaims claims, InviteList invites) {
+        return new SignInRules(settings, claims, invites);
     }
 
     @Bean
